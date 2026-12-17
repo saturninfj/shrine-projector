@@ -32,9 +32,9 @@ Being precise here matters more than sounding impressive.
 | Area | Current behaviour |
 |---|---|
 | Platform | macOS (Apple Silicon / Intel), Linux (Ubuntu, Debian, Fedora, Raspberry Pi OS; Wayland wlroots & X11), and Windows (Windows 10/11). |
-| Video | Hardware-accelerated screen capture → MJPEG frames over WebSocket.<br/>• macOS: `ffmpeg` via `avfoundation`<br/>• Linux: `wf-recorder` (Wayland/wlroots) or `ffmpeg` (`x11grab`/`kmsgrab`).<br/>• Windows: `ffmpeg` via `gdigrab`.<br/>Two profiles: `full` (native res, ~30 fps) and `kafe` (1280 px, 12 fps, for slow networks). |
+| Video | Hardware-accelerated screen capture → MJPEG frames over WebSocket.<br/>• macOS: `ffmpeg` via `avfoundation`<br/>• Linux: `wf-recorder` (Wayland/wlroots), `ffmpeg` (`x11grab`/`kmsgrab`), or GNOME Wayland via Mutter's RemoteDesktop/ScreenCast D-Bus API (works headless with a virtual monitor).<br/>• Windows: `ffmpeg` via `gdigrab`.<br/>Two profiles: `full` (native res, ~30 fps) and `kafe` (1280 px, 12 fps, for slow networks). |
 | Audio | System audio PCM over WebSocket.<br/>• macOS: via [BlackHole](https://github.com/ExistentialAudio/BlackHole) loopback driver with PortAudio (`sounddevice`).<br/>• Linux: via PulseAudio/PipeWire monitor source.<br/>• Windows: via WASAPI / Stereo Mix loopback. |
-| Input | Mouse, scroll, keyboard and paste injected natively:<br/>• macOS: CoreGraphics via `ctypes`<br/>• Linux: kernel `/dev/uinput` via `python-evdev` (virtual absolute tablet/mouse + keyboard).<br/>• Windows: Win32 `SendInput` & `SetCursorPos` via `ctypes` (zero external dependencies).<br/>Rate-limited (default 120 events/s), coordinates clamped to the screen. |
+| Input | Mouse, scroll, keyboard and paste injected natively:<br/>• macOS: CoreGraphics via `ctypes`<br/>• Linux: kernel `/dev/uinput` via `python-evdev` (virtual absolute tablet/mouse + keyboard), or Mutter RemoteDesktop input on GNOME.<br/>• Windows: Win32 `SendInput` & `SetCursorPos` via `ctypes` (zero external dependencies).<br/>Rate-limited (default 120 events/s), coordinates clamped to the screen. |
 | Auth | Static bearer tokens from a local config file, compared in constant time. Each token is either `admin` (view + control) or `viewer` (view only; input is dropped server-side). The daemon refuses to start with placeholder or short tokens. |
 | Network gate | Source-IP allow-list (default: loopback + Tailscale CGNAT range). Bind address is configurable; default is `127.0.0.1`, intended to sit behind `tailscale serve` for HTTPS. |
 | Clipboard | Plain UTF-8 text only, null bytes stripped, length-capped (default 64 KiB). Host → client clipboard sync does not exist. |
@@ -85,6 +85,21 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 python3 scripts/init-config
 ./scripts/run.sh
 ```
+
+### GNOME Wayland (including headless boxes)
+
+`wf-recorder` and `kmsgrab` do not work on GNOME Wayland (not wlroots; headless machines have no KMS plane). Set `"engine": "gnome"` in the `display` section of `config/shrine-config.json` and the daemon starts `server/gnome_rd_helper.py`, which uses Mutter's own D-Bus API (`org.gnome.Mutter.RemoteDesktop` + `ScreenCast.RecordVirtual`) to create a virtual monitor of `display.width` x `display.height`, stream it through PipeWire/GStreamer as JPEG, and inject pointer/keyboard events. No portal dialog is needed because it runs inside the user's own session.
+
+```bash
+sudo apt install -y python3-gi python3-dbus gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good
+```
+
+```json
+"display": { "engine": "gnome", "width": 1920, "height": 1080 },
+"gnome": { "unlock_on_start": false, "relock_on_stop": true }
+```
+
+The helper must run with the system Python (`/usr/bin/python3`) because it needs `gi` and `dbus`. GNOME refuses new sessions while the screen is locked; `unlock_on_start` lets the helper unlock the user's own session via `loginctl` and lock it again on stop. Idle is inhibited while a viewer is connected.
 
 ## Setup (Windows 10 / 11)
 

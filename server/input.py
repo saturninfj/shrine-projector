@@ -5,6 +5,7 @@ Supports Mouse, Scroll Wheel, Keyboard typing, Special Keys, and Modifiers.
 """
 
 import os
+import json
 import sys
 import time
 import logging
@@ -119,7 +120,7 @@ def get_macos_screen_resolution() -> Tuple[int, int]:
                 return w, h
         except Exception as ex:
             logger.warning(f"Failed to query macOS display resolution: {ex}")
-    return 2560, 1440
+    return 1920, 1080
 
 
 def get_linux_screen_resolution() -> Tuple[int, int]:
@@ -730,6 +731,129 @@ class LinuxUInputBackend:
             self._kbd_ui.syn()
 
 
+class GnomeRemoteDesktopBackend:
+    """Input lewat sesi org.gnome.Mutter.RemoteDesktop yang dipegang gnome_rd_helper.py.
+
+    Helper hidup selama capture aktif; backend ini kirim JSON per baris ke socket-nya.
+    Socket belum ada (stream mati) = event dibuang diam-diam, nyambung lagi otomatis.
+    Keycode = kode evdev (tabel WEB_TO_EVDEV_KEY_MAP sama kayak uinput).
+    """
+
+    MOD_KEYS = ("Shift", "ShiftLeft", "ShiftRight", "Control", "Ctrl", "ControlLeft", "ControlRight",
+                "Alt", "Option", "AltLeft", "AltRight", "Meta", "Command", "Cmd", "MetaLeft", "MetaRight")
+    BTN = {"left": 0x110, "right": 0x111, "middle": 0x112}
+    MOD_CODES = (42, 54, 29, 97, 56, 100, 125, 126)  # shift/ctrl/alt/meta kiri+kanan
+
+    def __init__(self, screen_size: Tuple[int, int]):
+        import socket as _socket
+        self._socket_mod = _socket
+        self.screen_width, self.screen_height = screen_size
+        self._sock = None
+        self._active_modifiers: Set[int] = set()
+        self.available = True
+        run_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        self._path = os.path.join(run_dir, "shrine-gnome-rd.sock")
+
+    def _send(self, **msg):
+        data = (json.dumps(msg) + "\n").encode()
+        for _ in range(2):
+            if self._sock is None:
+                try:
+                    s = self._socket_mod.socket(self._socket_mod.AF_UNIX, self._socket_mod.SOCK_STREAM)
+                    s.settimeout(0.5)
+                    s.connect(self._path)
+                    self._sock = s
+                except OSError:
+                    return
+            try:
+                self._sock.sendall(data)
+                return
+            except OSError:
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+
+    @staticmethod
+    def _code(key: str) -> Optional[int]:
+        name = WEB_TO_EVDEV_KEY_MAP.get(key) or WEB_TO_EVDEV_KEY_MAP.get(key.lower())
+        if not name:
+            name = f"KEY_{key.upper()}"
+        if e is not None:
+            return getattr(e, name, None)
+        return None
+
+    def update_screen_size(self, width: int, height: int):
+        self.screen_width, self.screen_height = width, height
+
+    def mouse_move(self, x: float, y: float, is_drag: bool = False):
+        self._send(t="move", x=max(0.0, min(float(x), self.screen_width - 1)),
+                   y=max(0.0, min(float(y), self.screen_height - 1)))
+
+    def mouse_click(self, x: float, y: float, button: str, action: str):
+        self.mouse_move(x, y)
+        b = self.BTN.get(button, self.BTN["left"])
+        if action in ("down", "click"):
+            self._send(t="btn", b=b, s=1)
+        if action == "click":
+            time.sleep(0.03)
+        if action in ("up", "click"):
+            self._send(t="btn", b=b, s=0)
+
+    def mouse_scroll(self, dy: float):
+        steps = 1 if dy > 0 else (-1 if dy < 0 else 0)
+        if steps:
+            self._send(t="axis", steps=steps)
+
+    def key_event(self, key: str, action: str, modifiers: Optional[list] = None, exact_mods: bool = False):
+        if not key:
+            return
+        code = self._code(key)
+        if code is None:
+            logger.debug("Unmapped GNOME key event")
+            return
+        is_down = action in ("down", "press")
+        if key in self.MOD_KEYS:
+            if is_down:
+                self._active_modifiers.add(code)
+            elif action == "up":
+                self._active_modifiers.discard(code)
+        mod_codes = [c for c in (self._code(m) for m in (modifiers or [])) if c is not None]
+        for c in mod_codes:
+            self._send(t="key", code=c, s=1)
+        if action in ("click", "press"):
+            self._send(t="key", code=code, s=1)
+            time.sleep(0.02)
+            self._send(t="key", code=code, s=0)
+        else:
+            self._send(t="key", code=code, s=1 if is_down else 0)
+        if mod_codes and action in ("click", "press"):
+            for c in mod_codes:
+                if c not in self._active_modifiers:
+                    self._send(t="key", code=c, s=0)
+
+    def release_all_modifiers(self):
+        for c in set(self.MOD_CODES) | self._active_modifiers:
+            self._send(t="key", code=c, s=0)
+        self._active_modifiers.clear()
+
+    def paste_text(self, text: str):
+        if not text:
+            return
+        import shutil, subprocess
+        if not shutil.which("wl-copy"):
+            logger.warning("paste butuh wl-copy (apt install wl-clipboard)")
+            return
+        try:
+            p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
+            p.communicate(text.encode("utf-8"), timeout=1.0)
+        except Exception as ex:
+            logger.debug(f"wl-copy failed: {ex}")
+            return
+        self.key_event("v", "click", modifiers=["Control"])
+
+
 # ── Windows SendInput & Win32 ctypes definitions ──
 
 import ctypes
@@ -1107,14 +1231,17 @@ class InputController:
     - DummyInputBackend if running headless or missing libraries
     """
 
-    def __init__(self, screen_size: Optional[Tuple[int, int]] = None):
+    def __init__(self, screen_size: Optional[Tuple[int, int]] = None, engine: str = "auto"):
         if screen_size:
             self.screen_width, self.screen_height = screen_size
         else:
             self.screen_width, self.screen_height = get_screen_resolution()
 
         self.backend = None
-        if sys.platform == "darwin" and MACOS_CG_AVAILABLE:
+        if sys.platform == "linux" and engine == "gnome":
+            self.backend = GnomeRemoteDesktopBackend((self.screen_width, self.screen_height))
+            logger.info("InputController initialized with GNOME Mutter RemoteDesktop backend")
+        elif sys.platform == "darwin" and MACOS_CG_AVAILABLE:
             try:
                 self.backend = MacOSInputBackend((self.screen_width, self.screen_height))
                 logger.info("InputController initialized with macOS CoreGraphics backend")
@@ -1365,7 +1492,10 @@ class InputGuard:
         if not key or not self.check_rate_limit():
             return
 
-        logger.info(f"[INPUT KEY] key={key!r} act={action} mods={modifiers}")
+        # Karakter yang bisa dicetak JANGAN masuk log: user bisa ngetik password lewat Projector,
+        # dan journal systemd bisa persisten. Nama tombol khusus (Enter, Shift, ...) tetap dicatat.
+        shown = key if len(key) > 1 else "<char>"
+        logger.info(f"[INPUT KEY] key={shown} act={action} mods={modifiers}")
         norm_key = key
         if key in ("Cmd", "Meta"):
             norm_key = "Command"

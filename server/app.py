@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import asyncio
+import contextlib
 import logging
 import ipaddress
 from pathlib import Path
@@ -20,7 +21,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from server.auth import AuthGate
 from server.capture import ScreenCaptureEngine
-from server.input import InputGuard
+from server.input import InputGuard, InputController
 from server.audio import audio_engine
 from server.remote import RemoteTargets
 from server.tsidentity import TailscaleIdentityMiddleware
@@ -60,7 +61,11 @@ remote_targets = RemoteTargets(CONFIG, BASE_DIR / ".state")
 input_guard = InputGuard(
     max_rate_per_sec=CONFIG.get("security", {}).get("rate_limit_events_per_sec", 120),
     screen_size=(capture_engine.width, capture_engine.height),
-    max_clipboard_chars=CONFIG.get("security", {}).get("max_clipboard_chars", 65536)
+    max_clipboard_chars=CONFIG.get("security", {}).get("max_clipboard_chars", 65536),
+    controller=InputController(
+        screen_size=(capture_engine.width, capture_engine.height),
+        engine=capture_engine.engine,
+    ),
 )
 
 ALLOWED_SUBNETS = [
@@ -228,10 +233,14 @@ async def get_status(token: Optional[str] = Query(None)):
     else:
         ax_trusted = True
 
+    curr_w, curr_h = capture_engine.refresh_resolution()
+    input_guard.update_screen_size(curr_w, curr_h)
+
     return {
         "status": "online",
         "service": "ShrineProjector",
         "host_label": CONFIG.get("server", {}).get("host_label", "This Mac" if sys.platform == "darwin" else ("This PC" if sys.platform == "win32" else "This Linux Host")),
+        "host_os": sys.platform,
         "stream_active": capture_engine.is_active,
         "manual_off": is_manual_off(),
         "profile": capture_engine.profile,
@@ -349,7 +358,7 @@ async def mjpg_stream(token: Optional[str] = Query(None)):
 
 @app.get("/audio.mp3")
 async def audio_stream(token: Optional[str] = Query(None)):
-    """Live system audio broadcast from Mac Mini via BlackHole (128kbps stereo MP3)"""
+    """Live system audio broadcast from the host (BlackHole on macOS) (128kbps stereo MP3)"""
     token_info = auth_gate.verify_token(token)
     if not token_info:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token")
@@ -488,6 +497,10 @@ async def websocket_stream(websocket: WebSocket, token: Optional[str] = Query(No
         async with ws_lock:
             await websocket.send_json(data)
 
+    # Refresh screen dimensions dynamically to prevent coordinate mismatch
+    curr_w, curr_h = capture_engine.refresh_resolution()
+    input_guard.update_screen_size(curr_w, curr_h)
+
     # Send initial welcome metadata with stream_active flag
     await safe_send_json({
         "type": "init",
@@ -508,11 +521,13 @@ async def websocket_stream(websocket: WebSocket, token: Optional[str] = Query(No
                     await asyncio.sleep(0.3)
                     continue
                 try:
-                    async for frame in capture_engine.subscribe():
-                        if websocket in active_websockets and capture_engine.is_active:
-                            await safe_send_bytes(frame)
-                        else:
-                            break
+                    # aclosing: begitu break, langganan frame langsung ditutup (gak nyangkut di capture_engine)
+                    async with contextlib.aclosing(capture_engine.subscribe()) as frames:
+                        async for frame in frames:
+                            if websocket in active_websockets and capture_engine.is_active:
+                                await safe_send_bytes(frame)
+                            else:
+                                break
                 except Exception as frame_err:
                     logger.debug(f"Frame send error: {frame_err}")
                 await asyncio.sleep(0.01)

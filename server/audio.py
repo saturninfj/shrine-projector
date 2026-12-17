@@ -78,6 +78,10 @@ class AudioEngine:
                 logger.warning("[AUDIO] Device BlackHole 2ch gak ketemu di PortAudio, pakai ffmpeg")
                 return False
         elif sys.platform == "linux":
+            # PipeWire: stream capture dari device ALSA "pipewire" diarahin ke MONITOR sink default
+            # (suara sistem), bukan mic. Box headless gak punya source sama sekali → WirePlumber
+            # kebetulan udah jatuh ke monitor, tapi begitu ada mic/HDMI-in, tanpa ini yang kerekam mic.
+            os.environ.setdefault("PIPEWIRE_PROPS", "{ stream.capture.sink=true }")
             try:
                 devices = sd.query_devices()
                 # 1. Search for monitor or pulse/pipewire device

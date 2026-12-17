@@ -10,6 +10,7 @@ import shutil
 import asyncio
 import logging
 import subprocess
+import time
 import sys
 from typing import Optional, Tuple, AsyncGenerator, Dict, Any
 
@@ -25,36 +26,13 @@ class ScreenCaptureEngine:
         # Map 1-100 quality to ffmpeg mjpeg q:v (2-31, lower is better)
         self.ffmpeg_q = max(2, min(31, int(31 - (self.quality / 100.0) * 29)))
         self.screen_index = disp_cfg.get("screen_index", 0)
+        # "gnome" = host GNOME Wayland (juga headless): monitor virtual lewat API Mutter,
+        # lihat server/gnome_rd_helper.py. Ukuran monitor = display.width x display.height.
+        self.engine = disp_cfg.get("engine", "auto")
+        self.gnome_cfg = config.get("gnome", {})
         self.width = disp_cfg.get("width", 1920)
         self.height = disp_cfg.get("height", 1080)
-
-        if sys.platform == "darwin":
-            try:
-                from .input import get_macos_screen_resolution
-                w, h = get_macos_screen_resolution()
-                if w > 0 and h > 0:
-                    self.width, self.height = w, h
-                    logger.info(f"ScreenCaptureEngine dynamically detected native resolution: {w}x{h}")
-            except Exception as e:
-                logger.warning(f"Failed to auto-detect native resolution: {e}")
-        elif sys.platform == "linux":
-            try:
-                from .input import get_linux_screen_resolution
-                w, h = get_linux_screen_resolution()
-                if w > 0 and h > 0:
-                    self.width, self.height = w, h
-                    logger.info(f"ScreenCaptureEngine dynamically detected Linux resolution: {w}x{h}")
-            except Exception as e:
-                logger.warning(f"Failed to auto-detect Linux resolution: {e}")
-        elif sys.platform == "win32":
-            try:
-                from .input import get_windows_screen_resolution
-                w, h = get_windows_screen_resolution()
-                if w > 0 and h > 0:
-                    self.width, self.height = w, h
-                    logger.info(f"ScreenCaptureEngine dynamically detected Windows resolution: {w}x{h}")
-            except Exception as e:
-                logger.warning(f"Failed to auto-detect Windows resolution: {e}")
+        self.refresh_resolution()
 
         # Profil kualitas stream. "kafe" = hemat bandwidth buat WiFi kafe/seluler.
         # Ukuran canvas di client tetap resolusi asli (koordinat mouse gak berubah),
@@ -72,6 +50,7 @@ class ScreenCaptureEngine:
         self._running = False
         self._latest_frame: Optional[bytes] = None
         self._subscribers: set = set()
+        self._tarik: dict = {}  # queue -> waktu terakhir narik frame (monotonic)
         self._worker_task: Optional[asyncio.Task] = None
 
     @property
@@ -80,7 +59,10 @@ class ScreenCaptureEngine:
 
     @property
     def subscriber_count(self) -> int:
-        return len(self._subscribers)
+        # 11 Des: cuma hitung pelanggan yang beneran narik frame 30 dtk terakhir. Generator yang nyangkut
+        # (koneksi putus tanpa aclose) dulu bikin auto-off gak pernah jalan: ffmpeg hidup 6 hari (4–11 Des).
+        batas = time.monotonic() - 30
+        return sum(1 for t in self._tarik.values() if t >= batas)
 
     @property
     def resolution(self) -> Tuple[int, int]:
@@ -90,10 +72,44 @@ class ScreenCaptureEngine:
     def latest_frame(self) -> Optional[bytes]:
         return self._latest_frame
 
+    def refresh_resolution(self) -> Tuple[int, int]:
+        """Dynamically re-detect native display resolution."""
+        if self.engine == "gnome":
+            return self.width, self.height
+        if sys.platform == "darwin":
+            try:
+                from .input import get_macos_screen_resolution
+                w, h = get_macos_screen_resolution()
+                if w > 0 and h > 0:
+                    self.width, self.height = w, h
+                    return w, h
+            except Exception as e:
+                logger.warning(f"Failed to auto-detect native resolution: {e}")
+        elif sys.platform == "linux":
+            try:
+                from .input import get_linux_screen_resolution
+                w, h = get_linux_screen_resolution()
+                if w > 0 and h > 0:
+                    self.width, self.height = w, h
+                    return w, h
+            except Exception as e:
+                logger.warning(f"Failed to auto-detect Linux resolution: {e}")
+        elif sys.platform == "win32":
+            try:
+                from .input import get_windows_screen_resolution
+                w, h = get_windows_screen_resolution()
+                if w > 0 and h > 0:
+                    self.width, self.height = w, h
+                    return w, h
+            except Exception as e:
+                logger.warning(f"Failed to auto-detect Windows resolution: {e}")
+        return self.width, self.height
+
     async def start(self):
         """Start the capture worker (Activate)"""
         if self._running:
             return
+        self.refresh_resolution()
         self._running = True
         self._worker_task = asyncio.create_task(self._capture_loop())
         logger.info(f"Screen capture engine activated at ~{self.fps} FPS")
@@ -119,15 +135,28 @@ class ScreenCaptureEngine:
             self._worker_task = None
 
         if self._proc:
-            try:
-                self._proc.kill()
-                await self._proc.wait()
-            except Exception:
-                pass
-            self._proc = None
+            await self._terminate_proc()
 
         self._latest_frame = None
         logger.info("Screen capture engine deactivated (FFmpeg/wf-recorder terminated, RAM freed)")
+
+    async def _terminate_proc(self):
+        """SIGTERM dulu (helper GNOME perlu beres-beres: stop sesi, kunci layar lagi), baru SIGKILL."""
+        proc = self._proc
+        self._proc = None
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     async def set_profile(self, name: str) -> bool:
         """Ganti profil kualitas. Kalau capture lagi jalan, worker di-restart pakai profil baru."""
@@ -189,6 +218,21 @@ class ScreenCaptureEngine:
                         "-an",
                         "pipe:1"
                     ]
+                elif sys.platform == "linux" and self.engine == "gnome":
+                    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gnome_rd_helper.py")
+                    # q ffmpeg (2 bagus..31 jelek) → quality jpegenc (0..100)
+                    jpeg_q = max(10, min(95, int(100 - (int(q_val) - 2) * 3)))
+                    cmd = [
+                        "/usr/bin/python3", helper,
+                        "--width", str(self.width), "--height", str(self.height),
+                        "--fps", fps_val, "--quality", str(jpeg_q),
+                    ]
+                    if prof.get("width"):
+                        cmd += ["--out-width", str(int(prof["width"]))]
+                    if self.gnome_cfg.get("unlock_on_start", False):
+                        cmd.append("--unlock")
+                    if self.gnome_cfg.get("relock_on_stop", True):
+                        cmd.append("--relock")
                 elif sys.platform == "linux":
                     if shutil.which("wf-recorder"):
                         # Wayland / wlroots native capture via wf-recorder
@@ -257,7 +301,8 @@ class ScreenCaptureEngine:
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL
+                    # helper GNOME nulis log penting (unlock/lock, gst mati) → biarin ke journal
+                    stderr=None if self.engine == "gnome" else asyncio.subprocess.DEVNULL
                 )
 
                 buf = bytearray()
@@ -301,12 +346,7 @@ class ScreenCaptureEngine:
                     await asyncio.sleep(2)
             finally:
                 if self._proc:
-                    try:
-                        self._proc.kill()
-                        await self._proc.wait()
-                    except Exception:
-                        pass
-                    self._proc = None
+                    await self._terminate_proc()
 
     async def subscribe(self) -> AsyncGenerator[bytes, None]:
         """
@@ -317,10 +357,13 @@ class ScreenCaptureEngine:
         if self._latest_frame:
             q.put_nowait(self._latest_frame)
         self._subscribers.add(q)
+        self._tarik[q] = time.monotonic()
         try:
             while self._running:
                 frame = await q.get()
+                self._tarik[q] = time.monotonic()
                 if frame:
                     yield frame
         finally:
             self._subscribers.discard(q)
+            self._tarik.pop(q, None)

@@ -390,6 +390,8 @@
       }
     }
 
+
+
     /* HUD auto-hide: HUD + bar bawah ngumpet, sisa pil kecil di pojok kanan bawah */
     .hud, .termius-bar {
       transition: opacity 0.22s ease, visibility 0.22s ease;
@@ -580,7 +582,7 @@
           <span>●</span> STANDBY MODE (0% RAM / 0% CPU)
         </div>
         <h2 class="standby-title">Capture Deactivated</h2>
-        <p class="standby-desc">FFmpeg is terminated. Mac Mini memory and processor are completely resting.</p>
+        <p class="standby-desc">FFmpeg is terminated. Host CPU and memory are idle.</p>
         <button class="btn-activate" id="btn-activate-overlay">
           <span>▶</span> ACTIVATE STREAM
         </button>
@@ -598,7 +600,7 @@
     <button class="t-btn t-modifier" id="t-ctrl" data-mod="Control">CTRL</button>
     <button class="t-btn t-modifier" id="t-cmd" data-mod="Command">CMD</button>
     <button class="t-btn t-modifier" id="t-shift" data-mod="Shift">SHIFT</button>
-    <button class="t-btn" id="t-paste" title="Paste to Mac Mini">PASTE</button>
+    <button class="t-btn" id="t-paste" title="Paste to host">PASTE</button>
     <span class="t-divider"></span>
     <button class="t-btn t-arrow" data-key="ArrowLeft" title="Left">←</button>
     <button class="t-btn t-arrow" data-key="ArrowUp" title="Up">↑</button>
@@ -939,6 +941,7 @@
         if (res.ok) {
           const data = await res.json();
           canControl = !!data.can_control;
+          if (data.host_os) { hostIsMac = data.host_os === 'darwin'; renderMacKeys(); }
           if (token) { try { localStorage.setItem('shrine_projector_token', token); } catch (e) {} }
           if (canControl) setupRemote();
           if (data.display) {
@@ -1083,7 +1086,7 @@
           console.warn('Clipboard read error:', err);
         }
         if (!text) {
-          text = prompt('Paste text to send to Mac Mini:');
+          text = prompt('Paste text to send to host:');
         }
         if (text) {
           sendInputEvent('clipboard_paste', { text: text });
@@ -1204,6 +1207,10 @@
 
     document.addEventListener('pointerlockchange', () => {
       isPointerLocked = (document.pointerLockElement === canvas);
+      if (isPointerLocked && lastSentX !== null) {
+        virtualCursorX = lastSentX;
+        virtualCursorY = lastSentY;
+      }
       btnLock.classList.toggle('active', isPointerLocked);
       btnLock.innerHTML = isPointerLocked ? '<span>🔓</span> Unlock' : '<span>🔒</span> Lock Cursor';
     });
@@ -1474,14 +1481,39 @@
           'key_event': '/api/input/key'
         };
         const endpoint = endpointMap[evtType];
-        if (endpoint) {
-          fetch(`${endpoint}?token=${encodeURIComponent(token)}`, {
+        if (endpoint) enqueueRest(evtType, endpoint, payload);
+      }
+    }
+
+    // Antrian REST: fetch paralel bisa nyampe server ACAK urutannya (move lama nimpa move baru,
+    // kursor Mac berhenti di posisi basi). Jadi satu request jalan sekali, berurutan; move yang
+    // numpuk di antrian dilebur jadi posisi terbaru aja.
+    const restQueue = [];
+    let restBusy = false;
+    function enqueueRest(evtType, endpoint, payload) {
+      const last = restQueue[restQueue.length - 1];
+      if (evtType === 'mouse_move' && last && last.evtType === 'mouse_move') {
+        last.payload = payload;
+      } else {
+        restQueue.push({ evtType, endpoint, payload });
+      }
+      if (!restBusy) drainRest();
+    }
+    async function drainRest() {
+      restBusy = true;
+      while (restQueue.length) {
+        const { endpoint, payload } = restQueue.shift();
+        try {
+          await fetch(`${endpoint}?token=${encodeURIComponent(token)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
-          }).catch((err) => console.error('[INPUT_REST_ERR]', err));
+          });
+        } catch (err) {
+          console.error('[INPUT_REST_ERR]', err);
         }
       }
+      restBusy = false;
     }
 
     function getActiveDisplayElement() {
@@ -1491,9 +1523,26 @@
       return canvas;
     }
 
-    function getDisplayCoordinates(e) {
+    // Kotak gambar yang BENERAN kegambar di layar. Elemen pakai object-fit: contain, jadi kalau
+    // kotak elemen beda rasio sama gambarnya, ada letterbox DI DALAM elemen — rect mentah salah.
+    function getContentRect() {
       const el = getActiveDisplayElement();
       const rect = el.getBoundingClientRect();
+      const iw = (el === canvas ? canvas.width : el.naturalWidth) || hostWidth;
+      const ih = (el === canvas ? canvas.height : el.naturalHeight) || hostHeight;
+      const s = Math.min(rect.width / iw, rect.height / ih) || 1;
+      const width = iw * s;
+      const height = ih * s;
+      return {
+        left: rect.left + (rect.width - width) / 2,
+        top: rect.top + (rect.height - height) / 2,
+        width,
+        height
+      };
+    }
+
+    function getDisplayCoordinates(e) {
+      const rect = getContentRect();
       const scaleX = hostWidth / rect.width;
       const scaleY = hostHeight / rect.height;
       const clientX = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
@@ -1504,8 +1553,27 @@
       };
     }
 
+    // Throttle move ~60/detik TAPI posisi terakhir selalu dikirim (trailing). Versi lama
+    // ngebuang event di jendela 16 ms, termasuk event terakhir pas pointer berhenti →
+    // kursor Mac nyangkut puluhan px dari pointer iPad.
+    let pendingMove = null;
+    let moveTimer = null;
+    let lastSentX = null;
+    let lastSentY = null;
+    function queueMove(x, y) {
+      pendingMove = { x, y };
+      if (!moveTimer) flushMove();
+    }
+    function flushMove() {
+      if (!pendingMove) { moveTimer = null; return; }
+      lastSentX = pendingMove.x;
+      lastSentY = pendingMove.y;
+      sendInputEvent('mouse_move', pendingMove);
+      pendingMove = null;
+      moveTimer = setTimeout(flushMove, 16);
+    }
+
     // --- Pointer / Mouse / Trackpad / Touch Events (iPadOS & Desktop & iPhone) ---
-    let isThrottlingMove = false;
     let touchStartX = 0;
     let touchStartY = 0;
     let touchStartTime = 0;
@@ -1519,20 +1587,14 @@
       // Mouse / Trackpad
       if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
         if (isPointerLocked) {
-          virtualCursorX = Math.max(0, Math.min(hostWidth, virtualCursorX + e.movementX));
-          virtualCursorY = Math.max(0, Math.min(hostHeight, virtualCursorY + e.movementY));
-          if (!isThrottlingMove) {
-            isThrottlingMove = true;
-            setTimeout(() => { isThrottlingMove = false; }, 16);
-            sendInputEvent('mouse_move', { x: Math.round(virtualCursorX), y: Math.round(virtualCursorY) });
-          }
+          // movementX/Y dalam CSS px iPad → skala ke px host, sama kayak mode absolut.
+          const rect = getContentRect();
+          virtualCursorX = Math.max(0, Math.min(hostWidth, virtualCursorX + e.movementX * hostWidth / rect.width));
+          virtualCursorY = Math.max(0, Math.min(hostHeight, virtualCursorY + e.movementY * hostHeight / rect.height));
+          queueMove(Math.round(virtualCursorX), Math.round(virtualCursorY));
         } else {
-          if (!isThrottlingMove) {
-            isThrottlingMove = true;
-            setTimeout(() => { isThrottlingMove = false; }, 16);
-            const { x, y } = getDisplayCoordinates(e);
-            sendInputEvent('mouse_move', { x, y });
-          }
+          const { x, y } = getDisplayCoordinates(e);
+          queueMove(x, y);
         }
         return;
       }
@@ -1546,12 +1608,8 @@
             longPressTimer = null;
           }
           isTouchDrag = true;
-          if (!isThrottlingMove) {
-            isThrottlingMove = true;
-            setTimeout(() => { isThrottlingMove = false; }, 16);
-            const { x, y } = getDisplayCoordinates(e);
-            sendInputEvent('mouse_move', { x, y });
-          }
+          const { x, y } = getDisplayCoordinates(e);
+          queueMove(x, y);
         }
       }
     }
@@ -1566,6 +1624,7 @@
       if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
         e.preventDefault();
         const { x, y } = isPointerLocked ? { x: Math.round(virtualCursorX), y: Math.round(virtualCursorY) } : getDisplayCoordinates(e);
+        pendingMove = null;
         const isRight = (e.button === 2 || e.ctrlKey || armedRightClick);
         if (armedRightClick) setArmedRightClick(false);
         const button = isRight ? 'right' : 'left';
@@ -1602,6 +1661,7 @@
       if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
         e.preventDefault();
         const { x, y } = isPointerLocked ? { x: Math.round(virtualCursorX), y: Math.round(virtualCursorY) } : getDisplayCoordinates(e);
+        pendingMove = null;
         const isRight = (e.button === 2 || e.ctrlKey);
         const button = isRight ? 'right' : 'left';
         sendInputEvent('mouse_click', { x, y, button, action: 'up' });
@@ -1746,12 +1806,21 @@
       Slash: '/', Backquote: '`'
     };
     let macKeys = true;
+    // Host bukan Mac (Linux/Windows): shortcut pakai Ctrl. Cmd/Ctrl dari iPad/Mac dua-duanya
+    // dikirim sebagai Control (Cmd+C/V di keyboard Mac tetap copy/paste di host Linux).
+    let hostIsMac = true;
     try { macKeys = localStorage.getItem('shrine_mac_keys') !== '0'; } catch (e) {}
     const btnMacKeys = document.getElementById('btn-mackeys');
     const macKeysText = document.getElementById('mackeys-text');
 
     function renderMacKeys() {
       if (!btnMacKeys) return;
+      if (!hostIsMac) {
+        btnMacKeys.classList.add('active-amber');
+        macKeysText.textContent = 'Cmd→Ctrl';
+        btnMacKeys.disabled = true;
+        return;
+      }
       btnMacKeys.classList.toggle('active-amber', macKeys);
       macKeysText.textContent = macKeys ? 'Ctrl→Cmd' : 'Ctrl asli';
     }
@@ -1775,6 +1844,10 @@
       const m = new Set();
       if (e.shiftKey) m.add('Shift');
       if (e.altKey) m.add('Option');
+      if (!hostIsMac) {
+        if (e.metaKey || e.ctrlKey) m.add('Control');
+        return m;
+      }
       if (e.metaKey) m.add('Command');
       if (e.ctrlKey) m.add(macKeys ? 'Command' : 'Control');
       return m;
@@ -1922,6 +1995,7 @@
       if (!hudEl.classList.contains('collapsed')) collapseHud();
     });
     scheduleHudCollapse();
+
 
     init();
   </script>
